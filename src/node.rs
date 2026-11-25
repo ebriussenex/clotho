@@ -18,7 +18,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Error that stopped the node.
 #[derive(Debug, Error)]
 pub enum NodeErr {
     /// SIGINT or SIGTERM can't be listened to, so the node could not be stopped gracefully.
@@ -37,14 +36,11 @@ pub enum HandleErr {
     /// A task spawned by [`run`] ended without returning a result: it panicked or was aborted.
     #[error("node task ended abnormally: {0}")]
     Join(#[from] JoinError),
-    /// The app failed.
     #[error(transparent)]
     App(#[from] AppErr),
-    /// A reply couldn't be sent: the output task is gone.
     #[error(transparent)]
     Transport(#[from] TransportErr),
-    /// Reading or writing the stream failed. Malformed messages are not errors, they are
-    /// answered with a protocol error and skipped.
+    /// Reading or writing the stream failed.
     #[error(transparent)]
     Io(#[from] IoError),
 }
@@ -158,11 +154,9 @@ where
         }
     })
     .await;
+
     if stopped.is_err() {
-        tracing::warn!(
-            ?shutdown_grace,
-            "node did not stop in time, aborting its tasks"
-        );
+        tracing::warn!("node did not stop in time, aborting its tasks");
     }
 
     Ok(outcome?)

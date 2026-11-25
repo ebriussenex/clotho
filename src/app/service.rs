@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     app::{
+        ErrorKind::{Protocol, WrongOwner},
         command::{CommitOffsetsCommand, ListCommittedOffsetsCommand},
         fan_out::{self, FanOut},
         ownership::{Ownership, Partitioned},
@@ -24,18 +25,19 @@ use super::response::{
     CommandResponse, CommitOffsetsRes, ListCommittedOffsetsRes, PollRes, SendRes,
 };
 
-/// Errors that stop the app. Failures of single commands are replied to the client instead.
 #[derive(Debug, Error)]
 pub enum AppErr {
-    /// The log storage failed other than by shutting down.
     #[error(transparent)]
     Storage(#[from] StorageErr),
-    /// Replying or forwarding failed so that the node can't go on, e.g. the output task is gone.
     #[error(transparent)]
     Transport(#[from] TransportErr),
-    /// A command handler or forward task panicked.
     #[error("command handler task failed: {0}")]
     Handler(#[from] JoinError),
+}
+
+pub enum Owner {
+    Local,
+    Remote(String),
 }
 
 pub struct App {
@@ -67,9 +69,6 @@ impl App {
         }
     }
 
-    /// Handles commands from `command_rx` concurrently, at most `max_in_flight` at a time, until
-    /// `token` is cancelled or the channel closes.
-    ///
     /// # Errors
     ///
     /// The first [`AppErr`] of a handler. The other handlers are then cancelled and awaited;
@@ -108,6 +107,7 @@ impl App {
         if result.is_err() {
             handlers_token.cancel();
         }
+
         app.reject_queued(&mut command_rx).await;
         while let Some(joined) = handlers.join_next().await {
             if let Err(e) = joined.map_err(AppErr::from).flatten() {
@@ -173,10 +173,20 @@ impl App {
         source: CommandSource,
         command: SendCommand,
     ) -> Result<Reply<SendRes>, AppErr> {
-        if source == CommandSource::Client && !self.ownership.is_local(&command.key) {
-            let owner = self.ownership.owner(&command.key);
-            let result = self.transport.forward(token, owner, command).await;
-            return fan_out::owner_reply(owner, result);
+        let owner = self.ownership.owner(&command.key);
+        let local = self.ownership.islocal(&owner);
+
+        if !local {
+            return match source {
+                CommandSource::Client => {
+                    let result = self.transport.forward(token, owner, command).await;
+                    fan_out::owner_reply(owner, result)
+                }
+                CommandSource::Peer => Ok(Err(CommandError::new(
+                    WrongOwner,
+                    "node is not owner of a key",
+                ))),
+            };
         }
 
         match self.logs.append(&command.key, command.msg).await {

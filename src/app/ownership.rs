@@ -7,6 +7,11 @@ pub struct Ownership {
     seed: u64,
 }
 
+pub enum Owner {
+    Local,
+    Remote(String),
+}
+
 impl Ownership {
     pub fn new(local: String, peers: impl IntoIterator<Item = String>, seed: u64) -> Self {
         let mut nodes: Vec<String> = peers.into_iter().collect();
@@ -23,6 +28,11 @@ impl Ownership {
             .iter()
             .max_by_key(|node| wyhash::v1::wyhash(node.as_bytes(), key_hash))
             .map_or(self.local.as_str(), String::as_str)
+    }
+
+    // TODO: islocal
+    pub fn islocal(&self, owner: &str) -> bool {
+        self.local == owner
     }
 
     pub fn is_local(&self, key: &str) -> bool {

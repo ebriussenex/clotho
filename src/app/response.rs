@@ -64,6 +64,22 @@ pub enum ErrorKind {
     Protocol,
     /// Indefinite: a bug, e.g. a peer replied with a response of a wrong type.
     Internal,
+    WrongOwner,
+}
+
+pub enum ErrorKind {
+    Definite(Definite),
+    Retryable(Retryable),
+}
+
+enum Definite {
+    Unavailable,
+    Protocol,
+    WrongOwner,
+}
+
+enum Retryable {
+    Unavailable,
 }
 
 impl ErrorKind {
@@ -74,6 +90,9 @@ impl ErrorKind {
 
     /// Whether the command was certainly not applied.
     pub fn is_definite(self) -> bool {
-        matches!(self, ErrorKind::Unavailable | ErrorKind::Protocol)
+        matches!(
+            self,
+            ErrorKind::Unavailable | ErrorKind::Protocol | ErrorKind::WrongOwner
+        )
     }
 }
