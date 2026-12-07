@@ -3,7 +3,11 @@
 Every message is one line of JSON:
 
 ```json
-{"src": "c1", "dest": "n1", "body": {"type": "send", "msg_id": 1, "key": "k1", "msg": 42}}
+{
+  "src": "c1",
+  "dest": "n1",
+  "body": { "type": "send", "msg_id": 1, "key": "k1", "msg": 42 }
+}
 ```
 
 - `src`, `dest`: node or client ids.
@@ -65,17 +69,22 @@ Remembers the offsets the client has consumed. A committed offset never moves ba
 Any request may be answered with an error instead:
 
 ```json
-{"type": "error", "in_reply_to": 1, "code": 0, "text": "owner did not reply in time"}
+{
+  "type": "error",
+  "in_reply_to": 1,
+  "code": 0,
+  "text": "owner did not reply in time"
+}
 ```
 
 The code says whether the request took effect:
 
-| Code | Meaning | The request |
-|---|---|---|
-| 11 | temporarily unavailable | was not executed; may be retried |
-| 12 | malformed request | was not executed |
-| 0 | timeout | may or may not have been executed |
-| 13 | crash | may or may not have been executed |
+| Code | Meaning                 | The request                       |
+| ---- | ----------------------- | --------------------------------- |
+| 11   | temporarily unavailable | was not executed; may be retried  |
+| 12   | malformed request       | was not executed                  |
+| 0    | timeout                 | may or may not have been executed |
+| 13   | crash                   | may or may not have been executed |
 
 `text` tells the errors that share a code apart, for example `node is overloaded` and `node is
 shutting down` (both 11), or `owner did not reply in time` and `commit partially applied`
