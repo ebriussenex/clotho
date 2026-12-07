@@ -17,21 +17,18 @@ use crate::{
 use super::error_code;
 
 pub enum Outgoing {
-    /// Reply to a client, in the client protocol.
     CommandReply {
         msg_id: u64,
         response: CommandResponse,
         in_reply_to: u64,
         dest: String,
     },
-    /// Reply to a peer's `fwd`.
     ForwardReply {
         msg_id: u64,
         response: CommandResponse,
         in_reply_to: u64,
         dest: String,
     },
-    /// Error reply; the same for clients and peers.
     ErrorReply {
         msg_id: u64,
         error: CommandError,
@@ -100,7 +97,6 @@ impl From<CommandResponse> for ForwardedResponse {
     }
 }
 
-/// The client protocol lists every message with its own offset.
 fn numbered(msgs: HashMap<String, (u64, Vec<Bytes>)>) -> HashMap<String, Vec<(u64, JsonValue)>> {
     msgs.into_iter()
         .map(|(key, (from, entries))| {
@@ -117,8 +113,8 @@ fn numbered(msgs: HashMap<String, (u64, Vec<Bytes>)>) -> HashMap<String, Vec<(u6
 impl From<CommandError> for Payload {
     fn from(error: CommandError) -> Self {
         Payload::Error {
-            code: error_code::to_code(error.kind),
-            text: error.text,
+            code: error_code::to_code(error),
+            text: error.to_string(),
         }
     }
 }

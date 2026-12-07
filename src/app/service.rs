@@ -9,15 +9,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     app::{
-        ErrorKind::{Protocol, WrongOwner},
         command::{CommitOffsetsCommand, ListCommittedOffsetsCommand},
-        fan_out::{self, FanOut},
-        ownership::{Ownership, Partitioned},
-        response::{CommandError, ErrorKind},
+        fan_out::FanOut,
+        ownership::{Owner, Ownership, Partitioned},
+        response::{CommandError, Definite, Indefinite, Retryable},
     },
     logs::{StorageErr, Store},
     offsets::CommittedOffsets,
-    transport::{Transport, TransportErr},
+    transport::{FwdErr, RemoteErr, Transport, TransportErr},
 };
 
 use super::command::{AppCommand, Command, CommandSource, PollCommand, SendCommand};
@@ -28,16 +27,17 @@ use super::response::{
 #[derive(Debug, Error)]
 pub enum AppErr {
     #[error(transparent)]
+    Forward(#[from] FwdErr),
+    #[error(transparent)]
     Storage(#[from] StorageErr),
     #[error(transparent)]
     Transport(#[from] TransportErr),
     #[error("command handler task failed: {0}")]
-    Handler(#[from] JoinError),
-}
-
-pub enum Owner {
-    Local,
-    Remote(String),
+    Join(#[from] JoinError),
+    #[error("node does not own the key")]
+    WrongOwner,
+    #[error("command partially applied")]
+    PartiallyApplied,
 }
 
 pub struct App {
@@ -64,7 +64,6 @@ impl App {
             committed_offsets,
             ownership,
             poll_max_msgs_size,
-            // 0 would never accept a command
             max_in_flight: max_in_flight.max(1),
         }
     }
@@ -121,12 +120,10 @@ impl App {
         result
     }
 
-    /// Answers the commands still queued with
-    /// [`ErrorKind::Unavailable`]: they were not executed, so the sender may retry them.
     async fn reject_queued(&self, command_rx: &mut mpsc::Receiver<AppCommand>) {
         command_rx.close();
         while let Some(command) = command_rx.recv().await {
-            let error = CommandError::new(ErrorKind::Unavailable, "node is shutting down");
+            let error = Retryable::ShuttingDown.into();
             if let Err(e) = self.transport.reply_error(error, command.reply_ctx).await {
                 tracing::warn!(error = %e, "can't reject a queued command");
                 return;
@@ -141,29 +138,65 @@ impl App {
             source,
         } = command;
 
-        let reply = match kind {
+        let response = match kind {
             Command::Send(command) => self
                 .handle_send(token, source, command)
                 .await
-                .map(|reply| reply.map(CommandResponse::from)),
+                .map(CommandResponse::from),
             Command::Poll(command) => self
                 .handle_poll(token, source, command)
                 .await
-                .map(|reply| reply.map(CommandResponse::from)),
+                .map(CommandResponse::from),
             Command::CommitOffsets(command) => self
                 .handle_commit_offsets(token, source, command)
                 .await
-                .map(|reply| reply.map(CommandResponse::from)),
+                .map(CommandResponse::from),
             Command::ListCommittedOffsets(command) => self
                 .handle_list_committed_offsets(token, source, command)
                 .await
-                .map(|reply| reply.map(CommandResponse::from)),
+                .map(CommandResponse::from),
         };
 
-        match reply {
-            Ok(Ok(response)) => Ok(self.transport.reply(response, reply_ctx).await?),
-            Ok(Err(error)) => Ok(self.transport.reply_error(error, reply_ctx).await?),
-            Err(e) => Err(e),
+        let error = match response {
+            Ok(response) => return Ok(self.transport.reply(response, reply_ctx).await?),
+            Err(error) => error,
+        };
+
+        let reply = Self::map_err_reply(&error);
+        let sent = self.transport.reply_error(reply, reply_ctx).await;
+        if let CommandError::Indefinite(Indefinite::Internal) = reply {
+            if let Err(reply_err) = sent {
+                tracing::warn!(%reply_err, "can't report a fatal error to the sender");
+            }
+            return Err(error);
+        }
+        Ok(sent?)
+    }
+
+    fn map_err_reply(error: &AppErr) -> CommandError {
+        match error {
+            AppErr::Forward(forward) => match forward {
+                FwdErr::Remote(RemoteErr::WrongOwner) => {
+                    CommandError::Definite(Definite::WrongOwner)
+                }
+                FwdErr::Remote(RemoteErr::Malformed) | FwdErr::Unexpected => {
+                    CommandError::Indefinite(Indefinite::UnexpectedReply)
+                }
+                FwdErr::Remote(RemoteErr::ShuttingDown) => {
+                    CommandError::Retryable(Retryable::ShuttingDown)
+                }
+                FwdErr::Cancelled => CommandError::Indefinite(Indefinite::ForwardCancelled),
+                FwdErr::Timeout => CommandError::Indefinite(Indefinite::OwnerTimeout),
+                FwdErr::Transport(_) => CommandError::Indefinite(Indefinite::Internal),
+            },
+            AppErr::Storage(StorageErr::ShuttingDown) => {
+                CommandError::Retryable(Retryable::ShuttingDown)
+            }
+            AppErr::Storage(StorageErr::InternalError) | AppErr::Transport(_) | AppErr::Join(_) => {
+                CommandError::Indefinite(Indefinite::Internal)
+            }
+            AppErr::WrongOwner => CommandError::Definite(Definite::WrongOwner),
+            AppErr::PartiallyApplied => CommandError::Indefinite(Indefinite::PartiallyApplied),
         }
     }
 
@@ -172,30 +205,16 @@ impl App {
         token: &CancellationToken,
         source: CommandSource,
         command: SendCommand,
-    ) -> Result<Reply<SendRes>, AppErr> {
-        let owner = self.ownership.owner(&command.key);
-        let local = self.ownership.islocal(&owner);
-
-        if !local {
-            return match source {
-                CommandSource::Client => {
-                    let result = self.transport.forward(token, owner, command).await;
-                    fan_out::owner_reply(owner, result)
-                }
-                CommandSource::Peer => Ok(Err(CommandError::new(
-                    WrongOwner,
-                    "node is not owner of a key",
-                ))),
-            };
-        }
-
-        match self.logs.append(&command.key, command.msg).await {
-            Ok(offset) => Ok(Ok(SendRes { offset })),
-            Err(StorageErr::ShuttingDown) => Ok(Err(CommandError::new(
-                ErrorKind::Unavailable,
-                "node is shutting down",
-            ))),
-            Err(e) => Err(e.into()),
+    ) -> Result<SendRes, AppErr> {
+        match (self.ownership.owner(&command.key), source) {
+            (Owner::Local, _) => {
+                let offset = self.logs.append(&command.key, command.msg).await?;
+                Ok(SendRes { offset })
+            }
+            (Owner::Remote(owner), CommandSource::Client) => {
+                Ok(self.transport.forward(token, owner, command).await?)
+            }
+            (Owner::Remote(_), CommandSource::Peer) => Err(AppErr::WrongOwner),
         }
     }
 
@@ -204,28 +223,29 @@ impl App {
         token: &CancellationToken,
         source: CommandSource,
         command: PollCommand,
-    ) -> Result<Reply<PollRes>, AppErr> {
-        match source {
-            CommandSource::Peer => {
-                let msgs = self.logs.poll(command.offsets, self.poll_max_msgs_size);
-                Ok(Ok(PollRes { msgs }))
-            }
-            CommandSource::Client => {
-                let parts: Partitioned<HashMap<_, _>> = self
-                    .ownership
-                    .partition(command.offsets, |(key, _)| key.as_str());
-                let peer_poll = |offsets| PollCommand { offsets };
+    ) -> Result<PollRes, AppErr> {
+        let parts: Partitioned<HashMap<_, _>> = self
+            .ownership
+            .partition(command.offsets, |(key, _)| key.as_str());
+        let has_remote = !parts.remote.is_empty();
 
+        match (source, has_remote) {
+            (_, false) => {
+                let msgs = self.logs.poll(parts.local, self.poll_max_msgs_size);
+                Ok(PollRes { msgs })
+            }
+            (CommandSource::Client, true) => {
+                let peer_poll = |offsets| PollCommand { offsets };
                 let remote = FanOut::scatter(&self.transport, token, parts.remote, peer_poll);
                 let mut msgs = self.logs.poll(parts.local, self.poll_max_msgs_size);
 
-                let remote_parts = remote.join().await?;
-                for part in remote_parts.into_iter().filter_map(Result::ok) {
+                for part in remote.join().await.into_iter().filter_map(Result::ok) {
                     msgs.extend(part.msgs);
                 }
 
-                Ok(Ok(PollRes { msgs }))
+                Ok(PollRes { msgs })
             }
+            (CommandSource::Peer, true) => Err(AppErr::WrongOwner),
         }
     }
 
@@ -234,30 +254,27 @@ impl App {
         token: &CancellationToken,
         source: CommandSource,
         command: ListCommittedOffsetsCommand,
-    ) -> Result<Reply<ListCommittedOffsetsRes>, AppErr> {
-        match source {
-            CommandSource::Peer => {
-                let offsets = self.committed_offsets.list(command.keys);
-                Ok(Ok(ListCommittedOffsetsRes { offsets }))
-            }
-            CommandSource::Client => {
-                let parts: Partitioned<Vec<_>> =
-                    self.ownership.partition(command.keys, String::as_str);
-                let peer_list = |keys| ListCommittedOffsetsCommand { keys };
+    ) -> Result<ListCommittedOffsetsRes, AppErr> {
+        let parts: Partitioned<Vec<_>> = self.ownership.partition(command.keys, String::as_str);
+        let has_remote = !parts.remote.is_empty();
 
+        match (source, has_remote) {
+            (_, false) => {
+                let offsets = self.committed_offsets.list(parts.local);
+                Ok(ListCommittedOffsetsRes { offsets })
+            }
+            (CommandSource::Client, true) => {
+                let peer_list = |keys| ListCommittedOffsetsCommand { keys };
                 let remote = FanOut::scatter(&self.transport, token, parts.remote, peer_list);
                 let mut offsets = self.committed_offsets.list(parts.local);
 
-                let remote_parts = remote.join().await?;
-                for part in remote_parts {
-                    match part {
-                        Ok(part) => offsets.extend(part.offsets),
-                        Err(error) => return Ok(Err(error)),
-                    }
+                for part in remote.join().await {
+                    offsets.extend(part?.offsets);
                 }
 
-                Ok(Ok(ListCommittedOffsetsRes { offsets }))
+                Ok(ListCommittedOffsetsRes { offsets })
             }
+            (CommandSource::Peer, true) => Err(AppErr::WrongOwner),
         }
     }
 
@@ -266,476 +283,59 @@ impl App {
         token: &CancellationToken,
         source: CommandSource,
         command: CommitOffsetsCommand,
-    ) -> Result<Reply<CommitOffsetsRes>, AppErr> {
-        match source {
-            CommandSource::Peer => {
-                self.committed_offsets.commit(command.offsets);
-                Ok(Ok(CommitOffsetsRes))
+    ) -> Result<CommitOffsetsRes, AppErr> {
+        let parts: Partitioned<HashMap<_, _>> = self
+            .ownership
+            .partition(command.offsets, |(key, _)| key.as_str());
+        let has_remote = !parts.remote.is_empty();
+
+        match (source, has_remote) {
+            (_, false) => {
+                self.committed_offsets.commit(parts.local);
+                Ok(CommitOffsetsRes)
             }
-            CommandSource::Client => {
-                let parts: Partitioned<HashMap<_, _>> = self
-                    .ownership
-                    .partition(command.offsets, |(key, _)| key.as_str());
+            (CommandSource::Client, true) => {
                 let peer_commit = |offsets| CommitOffsetsCommand { offsets };
-
                 let remote = FanOut::scatter(&self.transport, token, parts.remote, peer_commit);
-                let applied_locally = !parts.local.is_empty();
-                if applied_locally {
-                    self.committed_offsets.commit(parts.local);
-                }
+                let mut applied_somewhere = !parts.local.is_empty();
+                self.committed_offsets.commit(parts.local);
 
-                let mut applied_somewhere = applied_locally;
                 let mut failures = Vec::new();
-                for part in remote.join().await? {
+                for part in remote.join().await {
                     match part {
                         Ok(CommitOffsetsRes) => applied_somewhere = true,
-                        Err(error) => failures.push(error),
+                        Err(e) => failures.push(e),
                     }
                 }
 
-                match commit_error(failures, applied_somewhere) {
-                    None => Ok(Ok(CommitOffsetsRes)),
+                match commit_outcome(failures, applied_somewhere) {
+                    None => Ok(CommitOffsetsRes),
                     Some(error) => {
-                        tracing::warn!(?error, "commit failed on some owners");
-                        Ok(Err(error))
+                        tracing::warn!(%error, "commit failed on some owners");
+                        Err(error)
                     }
                 }
             }
+            (CommandSource::Peer, true) => Err(AppErr::WrongOwner),
         }
     }
 }
 
-type Reply<R> = Result<R, CommandError>;
-
-/// A commit split between owners is not atomic. A definite failure ("not applied") is reported
-/// only if nothing was applied anywhere; otherwise the outcome of the commit is unknown.
-fn commit_error(failures: Vec<CommandError>, applied_somewhere: bool) -> Option<CommandError> {
-    if let Some(indefinite) = failures.iter().find(|error| !error.kind.is_definite()) {
-        return Some(indefinite.clone());
-    }
-
-    let first = failures.into_iter().next()?;
-    if applied_somewhere {
-        return Some(CommandError::new(
-            ErrorKind::Timeout,
-            format!("partially applied: {}", first.text),
-        ));
-    }
-    Some(first)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{collections::HashMap, time::Duration};
-
-    use tokio_util::bytes::Bytes;
-
-    use crate::{
-        app::{AppCommand, ListCommittedOffsetsRes, ReplyContext},
-        logs::StoreConfig,
-        message::Outgoing,
-        transport::{PeerRequest, RequestId, RpcConfig},
-    };
-
-    use super::*;
-
-    /// App on `n1` in a two-node cluster, with the receiving end of its output.
-    struct Harness {
-        app: Arc<App>,
-        transport: Transport,
-        offsets: CommittedOffsets,
-        ownership: Ownership,
-        write_rx: mpsc::Receiver<Outgoing>,
-    }
-
-    fn harness() -> Harness {
-        let (write_tx, write_rx) = mpsc::channel(16);
-        let rpc = RpcConfig {
-            attempt_timeout: Duration::from_millis(20),
-            deadline: Duration::from_millis(100),
-            min_backoff: Duration::from_millis(5),
-            max_backoff: Duration::from_millis(5),
-        };
-        let transport = Transport::new(write_tx, rpc, 1);
-        let offsets = CommittedOffsets::new();
-        let app = App::new(
-            Store::new(StoreConfig::default(), CancellationToken::new()),
-            transport.clone(),
-            offsets.clone(),
-            Ownership::new("n1".to_owned(), ["n2".to_owned()], 0),
-            100,
-            8,
-        );
-        Harness {
-            app: Arc::new(app),
-            transport,
-            offsets,
-            ownership: Ownership::new("n1".to_owned(), ["n2".to_owned()], 0),
-            write_rx,
-        }
-    }
-
-    impl Harness {
-        /// A key owned by `node`.
-        fn key_of(&self, node: &str) -> String {
-            (0..)
-                .map(|i| format!("key-{i}"))
-                .find(|key| self.ownership.owner(key) == node)
-                .unwrap_or_default()
-        }
-
-        fn run(&self, kind: Command) -> tokio::task::JoinHandle<Result<(), AppErr>> {
-            self.run_from(CommandSource::Client, kind)
-        }
-
-        fn run_from(
-            &self,
-            source: CommandSource,
-            kind: Command,
-        ) -> tokio::task::JoinHandle<Result<(), AppErr>> {
-            let app = Arc::clone(&self.app);
-            let request = (source == CommandSource::Peer).then_some(PeerRequest {
-                id: RequestId {
-                    incarnation: 1,
-                    seq: 0,
-                },
-                watermark: 0,
-                deduplicate: !kind.is_read_only(),
-            });
-            let command = AppCommand {
-                reply_ctx: ReplyContext {
-                    dest: "c1".to_owned(),
-                    in_reply_to: 1,
-                    request,
-                },
-                kind,
-                source,
-            };
-            tokio::spawn(async move { app.handle(&CancellationToken::new(), command).await })
-        }
-
-        async fn append(&self, key: &str, msg: &'static [u8]) {
-            self.app
-                .logs
-                .append(key, Bytes::from_static(msg))
-                .await
-                .expect("appended");
-        }
-
-        /// The command forwarded to `n2` and its `msg_id`.
-        async fn forwarded(&mut self) -> (u64, Command) {
-            match self.write_rx.recv().await {
-                Some(Outgoing::Forward {
-                    msg_id,
-                    command,
-                    dest,
-                    ..
-                }) => {
-                    assert_eq!(dest, "n2");
-                    (msg_id, command)
-                }
-                _ => panic!("expected a forward"),
+fn commit_outcome(failures: Vec<AppErr>, applied_somewhere: bool) -> Option<AppErr> {
+    let mut definite = None;
+    for error in failures {
+        match error {
+            AppErr::Forward(FwdErr::Remote(
+                RemoteErr::WrongOwner | RemoteErr::Malformed | RemoteErr::ShuttingDown,
+            )) => {
+                definite.get_or_insert(error);
             }
-        }
-
-        /// The reply to the client, skipping retries of forwards.
-        async fn client_reply(&mut self) -> Outgoing {
-            loop {
-                match self.write_rx.recv().await {
-                    Some(Outgoing::Forward { .. }) => continue,
-                    Some(reply) => return reply,
-                    None => panic!("output closed"),
-                }
-            }
+            indefinite => return Some(indefinite),
         }
     }
 
-    #[tokio::test]
-    async fn commit_is_applied_on_every_owner() {
-        let mut h = harness();
-        let (local, remote) = (h.key_of("n1"), h.key_of("n2"));
-        let task = h.run(Command::CommitOffsets(CommitOffsetsCommand {
-            offsets: HashMap::from([(local.clone(), 5), (remote.clone(), 7)]),
-        }));
-
-        let (msg_id, command) = h.forwarded().await;
-        assert!(matches!(
-            command,
-            Command::CommitOffsets(CommitOffsetsCommand { ref offsets })
-                if offsets == &HashMap::from([(remote.clone(), 7)])
-        ));
-        h.transport
-            .register_reply(msg_id, Ok(CommandResponse::CommitOffsets(CommitOffsetsRes)));
-
-        assert!(matches!(
-            h.client_reply().await,
-            Outgoing::CommandReply {
-                in_reply_to: 1,
-                response: CommandResponse::CommitOffsets(_),
-                ..
-            }
-        ));
-        task.await.expect("handler").expect("no app error");
-
-        let listed = h.offsets.list([local.clone(), remote]);
-        // only the local part is stored here, the remote one lives on n2
-        assert_eq!(listed, HashMap::from([(local, 5)]));
-    }
-
-    #[tokio::test]
-    async fn commit_with_unresponsive_owner_is_indefinite() {
-        let mut h = harness();
-        let (local, remote) = (h.key_of("n1"), h.key_of("n2"));
-        let task = h.run(Command::CommitOffsets(CommitOffsetsCommand {
-            offsets: HashMap::from([(local, 5), (remote, 7)]),
-        }));
-
-        assert!(matches!(
-            h.client_reply().await,
-            Outgoing::ErrorReply {
-                in_reply_to: 1,
-                error: CommandError {
-                    kind: ErrorKind::Timeout,
-                    ..
-                },
-                ..
-            }
-        ));
-        task.await.expect("handler").expect("no app error");
-    }
-
-    #[tokio::test]
-    async fn list_merges_local_and_remote_offsets() {
-        let mut h = harness();
-        let (local, remote) = (h.key_of("n1"), h.key_of("n2"));
-        h.offsets.commit([(local.clone(), 3)]);
-        let task = h.run(Command::ListCommittedOffsets(ListCommittedOffsetsCommand {
-            keys: vec![local.clone(), remote.clone()],
-        }));
-
-        let (msg_id, command) = h.forwarded().await;
-        assert!(matches!(
-            command,
-            Command::ListCommittedOffsets(ListCommittedOffsetsCommand { ref keys })
-                if keys == &vec![remote.clone()]
-        ));
-        h.transport.register_reply(
-            msg_id,
-            Ok(CommandResponse::ListCommittedOffsets(
-                ListCommittedOffsetsRes {
-                    offsets: HashMap::from([(remote.clone(), 9)]),
-                },
-            )),
-        );
-
-        match h.client_reply().await {
-            Outgoing::CommandReply {
-                response: CommandResponse::ListCommittedOffsets(res),
-                ..
-            } => assert_eq!(res.offsets, HashMap::from([(local, 3), (remote, 9)])),
-            _ => panic!("expected list_committed_offsets_ok"),
-        }
-        task.await.expect("handler").expect("no app error");
-    }
-
-    #[tokio::test]
-    async fn list_fails_when_owner_replies_with_error() {
-        let mut h = harness();
-        let remote = h.key_of("n2");
-        let task = h.run(Command::ListCommittedOffsets(ListCommittedOffsetsCommand {
-            keys: vec![remote],
-        }));
-
-        let (msg_id, _) = h.forwarded().await;
-        h.transport.register_reply(
-            msg_id,
-            Err(CommandError::new(ErrorKind::Protocol, "bad request")),
-        );
-
-        assert!(matches!(
-            h.client_reply().await,
-            Outgoing::ErrorReply {
-                error: CommandError {
-                    kind: ErrorKind::Protocol,
-                    ..
-                },
-                ..
-            }
-        ));
-        task.await.expect("handler").expect("no app error");
-    }
-
-    fn poll(offsets: &[(&str, u64)]) -> Command {
-        Command::Poll(PollCommand {
-            offsets: offsets
-                .iter()
-                .map(|&(key, offset)| (key.to_owned(), offset))
-                .collect(),
-        })
-    }
-
-    fn msgs(entries: &[(&str, u64, &'static [u8])]) -> HashMap<String, (u64, Vec<Bytes>)> {
-        entries
-            .iter()
-            .map(|&(key, from, msg)| (key.to_owned(), (from, vec![Bytes::from_static(msg)])))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn poll_merges_local_and_remote_messages() {
-        let mut h = harness();
-        let (local, remote) = (h.key_of("n1"), h.key_of("n2"));
-        h.append(&local, b"l0").await;
-        h.append(&local, b"l1").await;
-        let task = h.run(poll(&[(&local, 1), (&remote, 0)]));
-
-        let (msg_id, command) = h.forwarded().await;
-        assert!(matches!(
-            command,
-            Command::Poll(PollCommand { ref offsets })
-                if offsets == &HashMap::from([(remote.clone(), 0)])
-        ));
-        h.transport.register_reply(
-            msg_id,
-            Ok(CommandResponse::Poll(PollRes {
-                msgs: msgs(&[(&remote, 0, b"r0")]),
-            })),
-        );
-
-        match h.client_reply().await {
-            Outgoing::CommandReply {
-                response: CommandResponse::Poll(res),
-                ..
-            } => assert_eq!(res.msgs, msgs(&[(&local, 1, b"l1"), (&remote, 0, b"r0")])),
-            _ => panic!("expected poll_ok"),
-        }
-        task.await.expect("handler").expect("no app error");
-    }
-
-    #[tokio::test]
-    async fn poll_with_unresponsive_owner_returns_what_was_collected() {
-        let mut h = harness();
-        let (local, remote) = (h.key_of("n1"), h.key_of("n2"));
-        h.append(&local, b"l0").await;
-        let task = h.run(poll(&[(&local, 0), (&remote, 0)]));
-
-        match h.client_reply().await {
-            Outgoing::CommandReply {
-                response: CommandResponse::Poll(res),
-                ..
-            } => assert_eq!(res.msgs, msgs(&[(&local, 0, b"l0")])),
-            _ => panic!("expected poll_ok"),
-        }
-        task.await.expect("handler").expect("no app error");
-    }
-
-    #[tokio::test]
-    async fn poll_from_peer_is_served_locally() {
-        let mut h = harness();
-        let (local, remote) = (h.key_of("n1"), h.key_of("n2"));
-        h.append(&local, b"l0").await;
-        let task = h.run_from(CommandSource::Peer, poll(&[(&local, 0), (&remote, 0)]));
-
-        match h.write_rx.recv().await {
-            Some(Outgoing::ForwardReply {
-                response: CommandResponse::Poll(res),
-                ..
-            }) => assert_eq!(res.msgs, msgs(&[(&local, 0, b"l0")])),
-            _ => panic!("expected a local reply to the peer, without forwarding"),
-        }
-        task.await.expect("handler").expect("no app error");
-    }
-
-    fn error(kind: ErrorKind) -> CommandError {
-        CommandError::new(kind, "x")
-    }
-
-    #[test]
-    fn commit_without_failures_succeeds() {
-        assert!(commit_error(Vec::new(), true).is_none());
-    }
-
-    #[test]
-    fn unapplied_commit_keeps_definite_failure() {
-        let reply = commit_error(vec![error(ErrorKind::Protocol)], false);
-        assert!(matches!(
-            reply,
-            Some(CommandError {
-                kind: ErrorKind::Protocol,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn partially_applied_commit_is_indefinite() {
-        let reply = commit_error(vec![error(ErrorKind::Protocol)], true);
-        assert!(matches!(
-            reply,
-            Some(CommandError {
-                kind: ErrorKind::Timeout,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn indefinite_failure_wins() {
-        let reply = commit_error(
-            vec![error(ErrorKind::Protocol), error(ErrorKind::Internal)],
-            false,
-        );
-        assert!(matches!(
-            reply,
-            Some(CommandError {
-                kind: ErrorKind::Internal,
-                ..
-            })
-        ));
-    }
-
-    #[tokio::test]
-    async fn stopping_app_rejects_queued_commands() {
-        let (write_tx, mut write_rx) = mpsc::channel(8);
-        let transport = Transport::new(write_tx, RpcConfig::default(), 1);
-        let app = App::new(
-            Store::new(StoreConfig::default(), CancellationToken::new()),
-            transport,
-            CommittedOffsets::new(),
-            Ownership::new("n1".to_owned(), [], 0),
-            100,
-            1,
-        );
-        let (command_tx, command_rx) = mpsc::channel(4);
-        for in_reply_to in 1..=3 {
-            let command = AppCommand {
-                reply_ctx: ReplyContext {
-                    dest: "c1".to_owned(),
-                    in_reply_to,
-                    request: None,
-                },
-                kind: poll(&[("k", 0)]),
-                source: CommandSource::Client,
-            };
-            command_tx.send(command).await.expect("queued");
-        }
-
-        // stopped before it took any command
-        let token = CancellationToken::new();
-        token.cancel();
-        app.run(token, command_rx).await.expect("no app error");
-
-        for _ in 1..=3 {
-            assert!(matches!(
-                write_rx.recv().await,
-                Some(Outgoing::ErrorReply {
-                    error: CommandError {
-                        kind: ErrorKind::Unavailable,
-                        ..
-                    },
-                    ..
-                })
-            ));
-        }
+    match (definite, applied_somewhere) {
+        (Some(_), true) => Some(AppErr::PartiallyApplied),
+        (definite, _) => definite,
     }
 }

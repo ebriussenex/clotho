@@ -9,14 +9,10 @@ use tokio::{
 };
 use tokio_util::{bytes::Bytes, sync::CancellationToken, task::TaskTracker};
 
-/// Errors of the log storage.
 #[derive(Debug, Error)]
 pub enum StorageErr {
-    /// The storage is shutting down and accepts no appends. The append was not applied.
     #[error("storage is shutting down")]
     ShuttingDown,
-    /// A partition actor died before answering; the append may or may not have been applied.
-    /// A bug.
     #[error("internal error: partition actor died")]
     InternalError,
 }
@@ -194,7 +190,7 @@ enum PartitionMsg {
 
 /// Actor for log storage. The only place where logs are modified, with `PartitionHandle` owns state
 /// and makes decisions about sealing. Actor is per-topic object. Works for the same purpose for
-/// which write lock would have worked - makes writer single, appending logs sequentially.
+/// which write lock would have worked: makes writer single, appending logs sequentially.
 struct PartitionActor {
     receiver: mpsc::Receiver<PartitionMsg>,
     sealed: Arc<ArcSwap<SealedSegments>>,

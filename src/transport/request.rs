@@ -13,7 +13,6 @@ pub struct RequestId {
     pub seq: u64,
 }
 
-/// Deduplication identity for internode messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerRequest {
     pub id: RequestId,
@@ -58,14 +57,9 @@ impl OutboundRequests {
         }
     }
 
-    /// Starts a new request. It stays in flight (holds the watermark). When any `InFlight` dropped
-    /// `finish` method of `OutboundRequests` is called, removing sequence, causing `watermark`
-    /// method to return new value, updating (increasing) the watermark.
     pub fn begin(self: &Arc<Self>) -> InFlight {
         let mut state = self.lock();
         let seq = state.next_seq;
-        // u64 seqs are never exhausted in practice; saturating instead of overflowing keeps
-        // this panic-free.
         state.next_seq = seq.saturating_add(1);
         state.in_flight.insert(seq);
         drop(state);

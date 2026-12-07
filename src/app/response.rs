@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use thiserror::Error;
 use tokio_util::bytes::Bytes;
 
 #[derive(Debug)]
@@ -24,7 +25,6 @@ pub struct SendRes {
 
 #[derive(Debug, Clone)]
 pub struct PollRes {
-    /// Messages of each key, the first at the offset given with them.
     pub msgs: HashMap<String, (u64, Vec<Bytes>)>,
 }
 
@@ -36,63 +36,44 @@ pub struct ListCommittedOffsetsRes {
     pub offsets: HashMap<String, u64>,
 }
 
-/// Error reply to a command, sent to a client or received from a peer.
-#[derive(Debug, Clone)]
-pub struct CommandError {
-    pub kind: ErrorKind,
-    pub text: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum CommandError {
+    #[error(transparent)]
+    Definite(#[from] Definite),
+    #[error(transparent)]
+    Retryable(#[from] Retryable),
+    #[error(transparent)]
+    Indefinite(#[from] Indefinite),
 }
 
-impl CommandError {
-    pub fn new(kind: ErrorKind, text: impl Into<String>) -> Self {
-        Self {
-            kind,
-            text: text.into(),
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Definite {
+    #[error("malformed request")]
+    Malformed,
+    #[error("node does not own the key")]
+    WrongOwner,
 }
 
-/// Why a command failed. *Definite* kinds mean the command was certainly not applied,
-/// *indefinite* ones that it may or may not have been.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorKind {
-    /// Indefinite: no answer in time, e.g. the owner of a key was unreachable.
-    Timeout,
-    /// Definite and retryable: the node can't take the command now (overloaded, shutting down).
-    Unavailable,
-    /// Definite: the command is malformed or not supported.
-    Protocol,
-    /// Indefinite: a bug, e.g. a peer replied with a response of a wrong type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Retryable {
+    #[error("node is overloaded")]
+    Overloaded,
+    #[error("node is shutting down")]
+    ShuttingDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Indefinite {
+    #[error("owner did not reply in time")]
+    OwnerTimeout,
+    #[error("node is shutting down, owner may have executed the command")]
+    ForwardCancelled,
+    #[error("unexpected reply from owner")]
+    UnexpectedReply,
+    #[error("commit partially applied")]
+    PartiallyApplied,
+    #[error("unrecognized error")]
+    Unrecognized,
+    #[error("internal error, the command may have been executed")]
     Internal,
-    WrongOwner,
-}
-
-pub enum ErrorKind {
-    Definite(Definite),
-    Retryable(Retryable),
-}
-
-enum Definite {
-    Unavailable,
-    Protocol,
-    WrongOwner,
-}
-
-enum Retryable {
-    Unavailable,
-}
-
-impl ErrorKind {
-    /// Whether sending the same request again may succeed.
-    pub fn is_retryable(self) -> bool {
-        matches!(self, ErrorKind::Unavailable)
-    }
-
-    /// Whether the command was certainly not applied.
-    pub fn is_definite(self) -> bool {
-        matches!(
-            self,
-            ErrorKind::Unavailable | ErrorKind::Protocol | ErrorKind::WrongOwner
-        )
-    }
 }

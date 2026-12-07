@@ -12,7 +12,7 @@ pub use command::{
 pub use ownership::Ownership;
 pub use request::Request;
 pub use response::{
-    CommandError, CommandReply, CommandResponse, CommitOffsetsRes, ErrorKind,
-    ListCommittedOffsetsRes, PollRes, SendRes,
+    CommandError, CommandReply, CommandResponse, CommitOffsetsRes, Definite, Indefinite,
+    ListCommittedOffsetsRes, PollRes, Retryable, SendRes,
 };
 pub use service::{App, AppErr};

@@ -12,7 +12,6 @@ impl CommittedOffsets {
         Self::default()
     }
 
-    /// An offset never moves back: retried and reordered commits are harmless.
     pub fn commit(&self, offsets: impl IntoIterator<Item = (String, u64)>) {
         for (key, new_offset) in offsets {
             self.offsets
@@ -22,7 +21,6 @@ impl CommittedOffsets {
         }
     }
 
-    /// Keys without a committed offset are left out.
     pub fn list(&self, keys: impl IntoIterator<Item = String>) -> HashMap<String, u64> {
         keys.into_iter()
             .filter_map(|key| {

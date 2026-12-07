@@ -3,12 +3,6 @@ use crate::app::{
     ListCommittedOffsetsRes, PollCommand, PollRes, SendCommand, SendRes,
 };
 
-/// A command together with the only response it can be answered with.
-///
-/// Ties a command to its response at compile time: forwarding a [`PollCommand`] yields a
-/// [`PollRes`], and a handler of a [`PollCommand`] can reply only a [`PollRes`]. The one place
-/// left to check at run time is a reply from another node, see
-/// [`Transport::forward`](crate::transport::Transport::forward).
 pub trait Request: Into<Command> + Send + 'static {
     type Response: Into<CommandResponse>
         + TryFrom<CommandResponse, Error = CommandResponse>

@@ -7,9 +7,9 @@ pub struct Ownership {
     seed: u64,
 }
 
-pub enum Owner {
+pub enum Owner<'a> {
     Local,
-    Remote(String),
+    Remote(&'a str),
 }
 
 impl Ownership {
@@ -22,21 +22,21 @@ impl Ownership {
         Self { local, nodes, seed }
     }
 
-    pub fn owner(&self, key: &str) -> &str {
+    pub fn owner(&self, key: &str) -> Owner<'_> {
+        let node = self.owner_node(key);
+        if node == self.local {
+            Owner::Local
+        } else {
+            Owner::Remote(node)
+        }
+    }
+
+    fn owner_node(&self, key: &str) -> &str {
         let key_hash = wyhash::v1::wyhash(key.as_bytes(), self.seed);
         self.nodes
             .iter()
             .max_by_key(|node| wyhash::v1::wyhash(node.as_bytes(), key_hash))
             .map_or(self.local.as_str(), String::as_str)
-    }
-
-    // TODO: islocal
-    pub fn islocal(&self, owner: &str) -> bool {
-        self.local == owner
-    }
-
-    pub fn is_local(&self, key: &str) -> bool {
-        self.owner(key) == self.local
     }
 
     pub fn partition<T, C: Default + Extend<T>>(
@@ -50,18 +50,15 @@ impl Ownership {
         };
 
         for item in items {
-            let owner = self.owner(key(&item));
-            if owner == self.local {
-                partitioned.local.extend([item]);
-            } else {
-                partitioned.remote.entry(owner).or_default().extend([item]);
+            match self.owner(key(&item)) {
+                Owner::Local => partitioned.local.extend([item]),
+                Owner::Remote(node) => partitioned.remote.entry(node).or_default().extend([item]),
             }
         }
         partitioned
     }
 }
 
-/// Items of a multi-key command split by owner.
 #[derive(Debug)]
 pub struct Partitioned<'a, C> {
     pub local: C,
@@ -75,12 +72,12 @@ mod tests {
     const SEED: u64 = 7;
     const KEYS: [&str; 6] = ["orders", "payments", "audit", "clicks", "users", ""];
 
-    fn nodes(ids: &[&str]) -> Vec<String> {
-        ids.iter().map(|id| id.to_string()).collect()
-    }
-
     fn ownership(local: &str, peers: &[&str]) -> Ownership {
-        Ownership::new(local.to_string(), nodes(peers), SEED)
+        Ownership::new(
+            local.to_string(),
+            peers.iter().map(|id| id.to_string()),
+            SEED,
+        )
     }
 
     #[test]
@@ -90,8 +87,8 @@ mod tests {
         let n3 = ownership("n3", &["n1", "n2"]);
 
         for key in KEYS {
-            assert_eq!(n1.owner(key), n2.owner(key));
-            assert_eq!(n1.owner(key), n3.owner(key));
+            assert_eq!(n1.owner_node(key), n2.owner_node(key));
+            assert_eq!(n1.owner_node(key), n3.owner_node(key));
         }
     }
 
@@ -104,7 +101,10 @@ mod tests {
         ];
 
         for key in KEYS {
-            let local_owners = ring.iter().filter(|o| o.is_local(key)).count();
+            let local_owners = ring
+                .iter()
+                .filter(|o| matches!(o.owner(key), Owner::Local))
+                .count();
             assert_eq!(local_owners, 1, "key {key:?}");
         }
     }
@@ -115,7 +115,7 @@ mod tests {
         let noisy = ownership("n1", &["n3", "n2", "n2", "n1"]);
 
         for key in KEYS {
-            assert_eq!(clean.owner(key), noisy.owner(key));
+            assert_eq!(clean.owner_node(key), noisy.owner_node(key));
         }
     }
 
@@ -123,7 +123,7 @@ mod tests {
     fn single_node_owns_everything() {
         let single = ownership("n1", &[]);
         for key in KEYS {
-            assert!(single.is_local(key));
+            assert!(matches!(single.owner(key), Owner::Local));
         }
     }
 
@@ -134,7 +134,7 @@ mod tests {
 
         for i in 0..1000 {
             let key = format!("key-{i}");
-            let (old, new) = (before.owner(&key), after.owner(&key));
+            let (old, new) = (before.owner_node(&key), after.owner_node(&key));
             assert!(old == new || new == "n4", "{key}: {old} -> {new}");
         }
     }
@@ -146,7 +146,7 @@ mod tests {
 
         for i in 0..1000 {
             let key = format!("key-{i}");
-            let (old, new) = (before.owner(&key), after.owner(&key));
+            let (old, new) = (before.owner_node(&key), after.owner_node(&key));
             assert!(old == new || old == "n2", "{key}: {old} -> {new}");
         }
     }
@@ -159,12 +159,12 @@ mod tests {
         let partitioned: Partitioned<Vec<String>> = ring.partition(keys.clone(), String::as_str);
 
         for key in &partitioned.local {
-            assert!(ring.is_local(key), "{key}");
+            assert!(matches!(ring.owner(key), Owner::Local), "{key}");
         }
         for (owner, keys) in &partitioned.remote {
             assert_ne!(*owner, "n1");
             for key in keys {
-                assert_eq!(ring.owner(key), *owner, "{key}");
+                assert_eq!(ring.owner_node(key), *owner, "{key}");
             }
         }
         let total =
@@ -180,7 +180,7 @@ mod tests {
         let mut counts = std::collections::HashMap::new();
         for i in 0..3000 {
             *counts
-                .entry(ring.owner(&format!("key-{i}")).to_string())
+                .entry(ring.owner_node(&format!("key-{i}")).to_string())
                 .or_insert(0) += 1;
         }
 
