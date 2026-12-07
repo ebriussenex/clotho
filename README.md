@@ -37,17 +37,17 @@ for lost, duplicated, or reordered messages.
 
 ### Results
 
-Runs of the commands above (2026-11-15) with Maelstrom's default network, which adds no
+Runs of the commands above with Maelstrom's default network, which adds no
 latency. Both runs passed the checker: no lost, duplicated, or reordered messages.
 
-| | 2 nodes, no faults | 3 nodes, partitions |
-|---|---|---|
-| Offered load | 1,000 ops/s | 1,000 ops/s |
-| Successful `send` + `poll` | 19,449 | 11,543 |
-| Availability (successful ops) | 99.97% | 99.08% |
-| `send` latency, p50 / p99 | 0.16 / 0.46 ms | 0.21 / 0.67 ms |
-| `poll` latency, p50 / p99 | 0.19 / 0.64 ms | 0.22 / 0.80 ms |
-| Inter-node messages per op | 1.27 | 1.62 |
+|                               | 2 nodes, no faults | 3 nodes, partitions |
+| ----------------------------- | ------------------ | ------------------- |
+| Offered load                  | 1,000 ops/s        | 1,000 ops/s         |
+| Successful `send` + `poll`    | 19,449             | 11,543              |
+| Availability (successful ops) | 99.97%             | 99.08%              |
+| `send` latency, p50 / p99     | 0.16 / 0.46 ms     | 0.21 / 0.67 ms      |
+| `poll` latency, p50 / p99     | 0.19 / 0.64 ms     | 0.22 / 0.80 ms      |
+| Inter-node messages per op    | 1.27               | 1.62                |
 
 Under partitions, 85 of 5,653 `send`s got an indefinite reply (the owner was unreachable
 until the forward deadline of 2 s) and none failed definitely. The slowest operation took
