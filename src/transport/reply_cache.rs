@@ -13,7 +13,6 @@ pub struct ReplyCache {
     origins: Mutex<HashMap<String, OriginState>>,
 }
 
-/// What to do with an incoming peer request.
 #[derive(Debug)]
 pub enum Admission {
     /// First time seen
@@ -34,7 +33,6 @@ struct OriginState {
 
 enum Slot {
     InProgress,
-    /// `Arc`: replaying under the lock is a refcount increment, not a deep copy.
     Done(Arc<CommandResponse>),
 }
 
@@ -55,15 +53,12 @@ impl ReplyCache {
             return state.admit(request);
         }
 
-        // The origin key is allocated only the first time an origin is seen.
         let mut state = OriginState::new(request.id.incarnation);
         let admission = state.admit(request);
         origins.insert(origin.to_owned(), state);
         admission
     }
 
-    /// Takes the response already wrapped in `Arc`, so the caller copies it before taking
-    /// the lock, not under it.
     pub fn complete(&self, origin: &str, id: RequestId, response: Arc<CommandResponse>) {
         if let Some(slot) = self.lock().get_mut(origin).and_then(|state| state.slot(id)) {
             *slot = Slot::Done(response);

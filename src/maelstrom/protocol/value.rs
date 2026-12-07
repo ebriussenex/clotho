@@ -14,14 +14,11 @@ use serde::{
 use serde_json::value::RawValue;
 use tokio_util::bytes::Bytes;
 
-/// A client's message: any JSON value, kept as its JSON text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonValue(pub Bytes);
 
 impl<'de> Deserialize<'de> for JsonValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // `RawValue` would keep the client's text without parsing it, but it can't be read from
-        // inside `#[serde(flatten)]` or an internally tagged enum, and `Body`/`Payload` are both.
         let value = serde_json::Value::deserialize(deserializer)?;
         let text = serde_json::to_vec(&value).map_err(de::Error::custom)?;
         Ok(Self(Bytes::from(text)))
@@ -30,15 +27,12 @@ impl<'de> Deserialize<'de> for JsonValue {
 
 impl Serialize for JsonValue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // Written verbatim, without building a `Value`. Every message stored through the client
-        // protocol is JSON text, so this fails only on a bug: the write fails and the node stops.
         let raw: &RawValue = serde_json::from_slice(&self.0)
             .map_err(|e| ser::Error::custom(format!("stored message is not a JSON value: {e}")))?;
         raw.serialize(serializer)
     }
 }
 
-/// Raw bytes, as a standard base64 string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Base64Bytes(pub Bytes);
 

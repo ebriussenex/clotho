@@ -106,7 +106,6 @@ pub enum ForwardedPayload {
     ListCommittedOffsets { keys: Vec<String> },
 }
 
-/// Successful reply to a `fwd`, nested the same way as the request.
 #[expect(
     clippy::enum_variant_names,
     reason = "variants are named after their wire types `*_ok`"

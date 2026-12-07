@@ -62,10 +62,9 @@ impl Msg<Payload> {
             | Payload::PollOk { .. }
             | Payload::CommitOffsetsOk
             | Payload::ListCommittedOffsetsOk { .. } => Err(DropReason::ClientReply),
-            Payload::Error { code, text } => command_reply(
-                envelope,
-                Err(CommandError::new(error_code::from_code(code), text)),
-            ),
+            Payload::Error { code, text } => {
+                command_reply(envelope, Err(error_code::from_wire(code, &text)))
+            }
         }
     }
 }

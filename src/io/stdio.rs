@@ -5,16 +5,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines, Stdin};
 use crate::io::{IoError, MessageReader, MessageWriter};
 use crate::maelstrom::protocol::wire::{Msg, MsgHeader};
 
-/// Failures of stdin/stdout. All of them are fatal for the node.
 #[derive(Debug, Error)]
 pub enum StdioErr {
-    /// Reading stdin failed.
     #[error("failed to read msg from stdio: {0}")]
     Read(#[source] std::io::Error),
-    /// Writing stdout failed.
     #[error("failed to write msg to stdout: {0}")]
     Write(#[source] std::io::Error),
-    /// A message couldn't be serialized, e.g. a stored message is not valid JSON. A bug.
     #[error("failed to serialize msg to json: {0}")]
     Serialize(#[source] serde_json::Error),
 }

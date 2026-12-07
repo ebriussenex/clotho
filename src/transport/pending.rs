@@ -30,8 +30,6 @@ impl PendingTable {
         }
     }
 
-    /// Delivers `reply` to the request that sent `msg_id`.
-    ///
     /// # Errors
     ///
     /// [`TransportErr::NotAwaited`] if no request waits for `msg_id` any more.

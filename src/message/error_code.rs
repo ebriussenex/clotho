@@ -1,47 +1,40 @@
-use crate::app::ErrorKind;
+use crate::app::{CommandError, Definite, Indefinite, Retryable};
 
 const TIMEOUT: u8 = 0;
-const NOT_SUPPORTED: u8 = 10;
 const TEMPORARILY_UNAVAILABLE: u8 = 11;
 const MALFORMED_REQUEST: u8 = 12;
 const CRASH: u8 = 13;
 
-pub(super) fn to_code(kind: ErrorKind) -> u8 {
-    match kind {
-        ErrorKind::Timeout => TIMEOUT,
-        ErrorKind::Unavailable => TEMPORARILY_UNAVAILABLE,
-        ErrorKind::Protocol => MALFORMED_REQUEST,
-        ErrorKind::Internal => CRASH,
-    }
-}
+const ALL: [CommandError; 10] = [
+    CommandError::Definite(Definite::Malformed),
+    CommandError::Definite(Definite::WrongOwner),
+    CommandError::Retryable(Retryable::Overloaded),
+    CommandError::Retryable(Retryable::ShuttingDown),
+    CommandError::Indefinite(Indefinite::OwnerTimeout),
+    CommandError::Indefinite(Indefinite::ForwardCancelled),
+    CommandError::Indefinite(Indefinite::UnexpectedReply),
+    CommandError::Indefinite(Indefinite::PartiallyApplied),
+    CommandError::Indefinite(Indefinite::Unrecognized),
+    CommandError::Indefinite(Indefinite::Internal),
+];
 
-pub(super) fn from_code(code: u8) -> ErrorKind {
-    match code {
-        TIMEOUT => ErrorKind::Timeout,
-        TEMPORARILY_UNAVAILABLE => ErrorKind::Unavailable,
-        NOT_SUPPORTED | MALFORMED_REQUEST => ErrorKind::Protocol,
-        _ => ErrorKind::Internal,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn codes_roundtrip() {
-        for kind in [
-            ErrorKind::Timeout,
-            ErrorKind::Unavailable,
-            ErrorKind::Protocol,
-            ErrorKind::Internal,
-        ] {
-            assert_eq!(from_code(to_code(kind)), kind);
+pub(super) fn to_code(error: CommandError) -> u8 {
+    match error {
+        CommandError::Definite(Definite::Malformed) => MALFORMED_REQUEST,
+        CommandError::Definite(Definite::WrongOwner) | CommandError::Retryable(_) => {
+            TEMPORARILY_UNAVAILABLE
         }
+        CommandError::Indefinite(
+            Indefinite::OwnerTimeout | Indefinite::ForwardCancelled | Indefinite::PartiallyApplied,
+        ) => TIMEOUT,
+        CommandError::Indefinite(
+            Indefinite::UnexpectedReply | Indefinite::Unrecognized | Indefinite::Internal,
+        ) => CRASH,
     }
+}
 
-    #[test]
-    fn unknown_code_is_internal() {
-        assert_eq!(from_code(200), ErrorKind::Internal);
-    }
+pub(super) fn from_wire(code: u8, text: &str) -> CommandError {
+    ALL.into_iter()
+        .find(|error| to_code(*error) == code && error.to_string() == text)
+        .unwrap_or(CommandError::Indefinite(Indefinite::Unrecognized))
 }
